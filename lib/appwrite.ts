@@ -10,3 +10,8 @@ export const account = new Account(client);
 export const tablesDB = new TablesDB(client);
 export const DB_ID = process.env.EXPO_PUBLIC_DB_ID!;
 export const HABITS_TABLE_ID = process.env.EXPO_PUBLIC_HABITS_TABLE_ID!;
+
+export interface RealtimeResponse {
+  events: string[];
+  payload: any;
+}
