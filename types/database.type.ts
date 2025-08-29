@@ -8,3 +8,8 @@ export interface Habit extends Models.DefaultRow {
   streak_count: number;
   last_completed: string;
 }
+
+export interface HabitCompletion extends Models.DefaultRow {
+  user_id: string;
+  habit_id: string;
+}

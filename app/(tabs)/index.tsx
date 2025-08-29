@@ -1,21 +1,25 @@
 import {
   client,
   DB_ID,
+  HABITS_COMPLETIONS_TABLE_ID,
   HABITS_TABLE_ID,
   RealtimeResponse,
   tablesDB,
 } from "@/lib/appwrite";
 import { useAuth } from "@/lib/auth-context";
-import { Habit } from "@/types/database.type";
+import { Habit, HabitCompletion } from "@/types/database.type";
 import MaterialCommunityIcons from "@expo/vector-icons/MaterialCommunityIcons";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ScrollView, StyleSheet, View } from "react-native";
-import { Query } from "react-native-appwrite";
+import { ID, Query } from "react-native-appwrite";
+import { Swipeable } from "react-native-gesture-handler";
 import { Button, Surface, Text } from "react-native-paper";
 
 export default function Index() {
   const { user, signOut } = useAuth();
   const [habits, setHabits] = useState<Habit[]>([]);
+  const [completions, setCompletions] = useState<string[]>([]);
+  const swipeableRefs = useRef<{ [key: string]: Swipeable | null }>({});
 
   useEffect(() => {
     const fetchHabits = async () => {
@@ -33,9 +37,40 @@ export default function Index() {
       }
     };
 
-    const channel = `databases.${DB_ID}.tables.${HABITS_TABLE_ID}.rows`;
+    const fetchCompletedTodayHabits = async () => {
+      const today = new Date();
+      today.setHours(0, 0, 0, 0);
+      try {
+        if (!user) return;
+        const response = await tablesDB.listRows({
+          databaseId: DB_ID,
+          tableId: HABITS_COMPLETIONS_TABLE_ID,
+          queries: [
+            Query.equal("user_id", user.$id),
+            Query.greaterThanEqual("$createdAt", today.toISOString()),
+          ],
+        });
+
+        const completedHabits = response.rows as HabitCompletion[];
+        setCompletions(completedHabits.map((habit) => habit.habit_id));
+      } catch (error) {
+        console.error("Failed to fetch habits:", error);
+      }
+    };
+
+    const completionsChannel = `databases.${DB_ID}.tables.${HABITS_COMPLETIONS_TABLE_ID}.rows`;
+    const completionsSubscription = client.subscribe(
+      completionsChannel,
+      (response: RealtimeResponse) => {
+        if (response.events.includes("databases.*.tables.*.rows.*.create")) {
+          fetchCompletedTodayHabits();
+        }
+      }
+    );
+
+    const habitsChannel = `databases.${DB_ID}.tables.${HABITS_TABLE_ID}.rows`;
     const habitsSubscription = client.subscribe(
-      channel,
+      habitsChannel,
       (response: RealtimeResponse) => {
         if (response.events.includes("databases.*.tables.*.rows.*.create")) {
           fetchHabits();
@@ -50,11 +85,86 @@ export default function Index() {
         }
       }
     );
+
+    fetchCompletedTodayHabits();
     fetchHabits();
+
     return () => {
       habitsSubscription();
+      completionsSubscription();
     };
   }, [user]);
+
+  const handleDeleteHabit = async (habitId: string) => {
+    try {
+      await tablesDB.deleteRow({
+        databaseId: DB_ID,
+        tableId: HABITS_TABLE_ID,
+        rowId: habitId,
+      });
+    } catch (error) {
+      console.error(error);
+    }
+  };
+
+  const handleCompleteHabit = async (habitId: string) => {
+    if (!user || completions.includes(habitId)) return;
+    try {
+      const currentDate = new Date().toISOString();
+
+      await tablesDB.createRow({
+        databaseId: DB_ID,
+        tableId: HABITS_COMPLETIONS_TABLE_ID,
+        rowId: ID.unique(),
+        data: {
+          habit_id: habitId,
+          user_id: user.$id,
+          $createdAt: currentDate,
+        },
+      });
+
+      const habit = habits.find((h) => h.$id === habitId);
+      if (!habit) return;
+
+      await tablesDB.updateRow({
+        databaseId: DB_ID,
+        tableId: HABITS_TABLE_ID,
+        rowId: habitId,
+        data: {
+          streak_count: habit.streak_count + 1,
+          last_completed: currentDate,
+        },
+      });
+    } catch (error) {
+      console.error(error);
+    }
+  };
+
+  const renderLeftActions = (habitId: string) => (
+    <View style={styles.swipeActionRight}>
+      {isHabitCompleted(habitId) ? (
+        <Text style={{ color: "#fff" }}>Completed</Text>
+      ) : (
+        <MaterialCommunityIcons
+          name="check-circle-outline"
+          size={32}
+          color={"#fff"}
+        />
+      )}
+    </View>
+  );
+
+  const renderRightActions = () => (
+    <View style={styles.swipeActionLeft}>
+      <MaterialCommunityIcons
+        name="trash-can-outline"
+        size={32}
+        color={"#fff"}
+      />
+    </View>
+  );
+
+  const isHabitCompleted = (habitId: string) => completions.includes(habitId);
 
   return (
     <View style={styles.container}>
@@ -74,31 +184,61 @@ export default function Index() {
           </View>
         ) : (
           habits.map((habit) => (
-            <Surface key={habit.$id} style={styles.card} elevation={0}>
-              <View style={styles.cardContent}>
-                <Text style={styles.cardTitle}>{habit.title}</Text>
-                <Text style={styles.cardDescription}>{habit.description}</Text>
-                <View style={styles.cardFooter}>
-                  <View style={styles.streakBadge}>
-                    <MaterialCommunityIcons
-                      name="fire"
-                      size={18}
-                      color={"#ff9800"}
-                    />
-                    <Text style={styles.streakText}>
-                      {habit.streak_count} day streak
-                    </Text>
-                  </View>
+            <Swipeable
+              key={habit.$id}
+              ref={(ref) => {
+                swipeableRefs.current[habit.$id] = ref;
+              }}
+              overshootLeft={false}
+              overshootRight={false}
+              renderLeftActions={() => renderLeftActions(habit.$id)}
+              renderRightActions={renderRightActions}
+              onSwipeableOpen={(direction) => {
+                if (direction === "right") {
+                  handleDeleteHabit(habit.$id);
+                  setHabits((prev) =>
+                    prev.filter((oldHabit) => oldHabit.$id !== habit.$id)
+                  );
+                } else {
+                  handleCompleteHabit(habit.$id);
+                  swipeableRefs.current[habit.$id]?.close();
+                }
+              }}
+            >
+              <Surface
+                style={[
+                  styles.card,
+                  isHabitCompleted(habit.$id) && styles.cardCompleted,
+                ]}
+                elevation={0}
+              >
+                <View style={styles.cardContent}>
+                  <Text style={styles.cardTitle}>{habit.title}</Text>
+                  <Text style={styles.cardDescription}>
+                    {habit.description}
+                  </Text>
+                  <View style={styles.cardFooter}>
+                    <View style={styles.streakBadge}>
+                      <MaterialCommunityIcons
+                        name="fire"
+                        size={18}
+                        color={"#ff9800"}
+                      />
+                      <Text style={styles.streakText}>
+                        {habit.streak_count} day streak
+                      </Text>
+                    </View>
 
-                  <View style={styles.frequencyBadge}>
-                    <Text style={styles.frequencyText}>
-                      {habit.frequency.charAt(0).toUpperCase() +
-                        habit.frequency.slice(1)}
-                    </Text>
+                    <View style={styles.frequencyBadge}>
+                      <Text style={styles.frequencyText}>
+                        {habit.frequency.charAt(0).toUpperCase() +
+                          habit.frequency.slice(1)}
+                      </Text>
+                    </View>
                   </View>
                 </View>
-              </View>
-            </Surface>
+              </Surface>
+            </Swipeable>
           ))
         )}
       </ScrollView>
@@ -182,5 +322,28 @@ const styles = StyleSheet.create({
   },
   emptyStateText: {
     color: "#666",
+  },
+  swipeActionLeft: {
+    justifyContent: "center",
+    alignItems: "flex-end",
+    flex: 1,
+    backgroundColor: "#e53935",
+    borderRadius: 18,
+    marginBottom: 18,
+    marginTop: 2,
+    paddingRight: 16,
+  },
+  swipeActionRight: {
+    backgroundColor: "#4caf50",
+    justifyContent: "center",
+    alignItems: "flex-start",
+    flex: 1,
+    borderRadius: 18,
+    marginBottom: 18,
+    marginTop: 2,
+    paddingLeft: 16,
+  },
+  cardCompleted: {
+    opacity: 0.6,
   },
 });
